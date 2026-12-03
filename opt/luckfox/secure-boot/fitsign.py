@@ -56,6 +56,16 @@ Pure stdlib.
   canonicalise <img> [-o <f>]            zero the key-dependent + timestamp bytes
   info         <img>                     what would be signed, and with what
 
+Optional hybrid post-quantum signature (prototype - no U-Boot verifies it yet):
+
+  pq-prepare   <img> [-o <f>]            add an empty /configurations/conf/pq-signature
+  pq-digest    <img> [-o <f>]            the 32 bytes the PQ key signs (= `digest`)
+  pq-sign      <img> --pq-key <k> [--key <pem>] [-o]   SLH-DSA sign (+ RSA re-sign)
+  pq-sign      <img> --sig <f> [--pq-pubkey <p>] [-o]  splice an external PQ signature
+  pq-verify    <img> --pq-pubkey <p> [--pubkey <pem>]  check PQ (and RSA) signatures
+
+See the HYBRID PQ SIGNATURE section below for what is covered and why.
+
 A full offline key swap of the whole chain is therefore:
 
   rkloader.py setkey download.bin  --pubkey new.pub   &&  rkloader.py sign ... --key new.key
@@ -63,6 +73,28 @@ A full offline key swap of the whole chain is therefore:
   fitsign.py  setkey uboot.img --pubkey new.pub --old-pubkey old.pub
   fitsign.py  rehash uboot.img  &&  fitsign.py sign uboot.img --key new.key
   fitsign.py  sign   boot.img   --key new.key          # carries no key itself
+
+HYBRID PQ SIGNATURE. An SLH-DSA-SHA2-128s signature (slhdsa.py, FIPS 205) in
+the node /configurations/conf/pq-signature, with properties `algo` =
+"slh-dsa-sha2-128s" and `value` (7856 bytes). It signs the SAME 32-byte
+signed_digest() the RSA signature signs, as a pure FIPS 205 message under the
+context string PQ_CTX (domain separation from the rootfs signature, which may
+share the key). It is a hybrid: both must verify; neither replaces the other.
+
+  * The node's PROPERTIES are outside the RSA-signed region (the node is not in
+    `hashed-nodes`), so once the node exists RSA and PQ can be signed in either
+    order, or on different machines, with byte-identical results.
+  * The node's EXISTENCE is inside it: every node's BEGIN/END token is hashed,
+    so adding the node changes the digest. pq-prepare therefore runs BEFORE any
+    signing, and a later strip of the node breaks the RSA signature too - a
+    downgrade to RSA-only is not possible without the RSA key.
+  * The name deliberately does not start with "signature": U-Boot's
+    fit_config_verify() treats every conf subnode whose name begins
+    "signature" as an RSA signature to check, so "signature-pq" would be
+    rejected by an unmodified U-Boot. "pq-signature" is ignored by it.
+  * The node is a grandchild of /configurations, has no unit address, and its
+    configuration stays in `hashed-nodes`, so the configuration-binding rules
+    (CVE-2020-10648 / CVE-2021-27097 / CVE-2021-27138) still hold.
 
 Exit codes: 0 ok, 1 usage/IO, 2 verification failed, 3 parse error.
 """
@@ -76,6 +108,13 @@ from rkloader import (RkError, deterministic_salt, load_pubkey,          # noqa:
 FDT_BEGIN_NODE, FDT_END_NODE, FDT_PROP, FDT_NOP, FDT_END = 1, 2, 3, 4, 9
 FDT_MAGIC = 0xd00dfeed
 SIG_NODE = "/configurations/conf/signature"
+PQ_NODE = "/configurations/conf/pq-signature"
+PQ_ALGO = "slh-dsa-sha2-128s"
+PQ_PARAMS_NAME = "SLH-DSA-SHA2-128s"
+PQ_SIG_BYTES, PQ_SK_BYTES, PQ_PK_BYTES = 7856, 64, 32
+# FIPS 205 context string. Fixed, never read from the image: an attacker-chosen
+# context would be a domain-separation bypass.
+PQ_CTX = b"seedsigner-fit-v1"
 
 
 class FitError(RkError):
@@ -274,6 +313,11 @@ def cmd_info(a):
     print("   regions        : %d, %d bytes total" % (len(regions), total))
     print("   signed digest  : %s" % signed_digest(buf).hex())
     print("   value          : %d bytes" % len(sig.get("value", (b"", 0))[0]))
+    pq = fdt_props(buf).get(PQ_NODE)
+    if pq is not None:
+        print("   pq-signature   : %s, %d bytes (outside the RSA-signed region)"
+              % (pq.get("algo", (b"?", 0))[0].rstrip(b"\x00").decode("latin1"),
+                 len(pq.get("value", (b"", 0))[0])))
     return 0
 
 
@@ -575,11 +619,244 @@ def cmd_canonicalise(a):
         raw, off = sig["timestamp"]
         buf[off:off + len(raw)] = b"\x00" * len(raw)
         cleared.append("timestamp (%d bytes, wall clock)" % len(raw))
+    pq = fdt_props(buf).get(PQ_NODE, {})
+    if "value" in pq:
+        raw, off = pq["value"]
+        buf[off:off + len(raw)] = b"\x00" * len(raw)
+        cleared.append("pq-signature value (%d bytes, key-dependent)" % len(raw))
     dst = write_out(buf, a.image, a.out)
     print("canonicalised %s" % dst)
     for c in cleared:
         print("   zeroed %s" % c)
     print("   sha256: %s" % hashlib.sha256(bytes(buf)).hexdigest())
+    return 0
+
+
+# --- hybrid post-quantum signature (see HYBRID PQ SIGNATURE above) ----------
+
+def _slhdsa():
+    """Import slhdsa.py lazily: the build bundles a fixed list of signers
+    (rkloader/fitsign/minisign/luckfox_release), so every non-PQ command must
+    keep working where slhdsa.py was not installed beside this file."""
+    try:
+        import slhdsa
+    except ImportError:
+        raise FitError("PQ commands need slhdsa.py beside fitsign.py")
+    assert slhdsa.PARAMS[PQ_PARAMS_NAME].sig_bytes == PQ_SIG_BYTES
+    return slhdsa
+
+
+def _fdt_prop_bytes(nameoff, value):
+    b = struct.pack(">III", FDT_PROP, len(value), nameoff) + value
+    return b + b"\x00" * (-len(b) % 4)
+
+
+def pq_prepare(buf):
+    """Return a NEW FIT with an empty pq-signature node added to the signed
+    configuration. The node changes the tree structure, which IS hashed, so any
+    existing RSA signature is stale afterwards: prepare first, then sign both.
+
+    The FDT grows by ~7.9 KiB. External payloads (mkimage -E, `data-position`)
+    that would now overlap it are moved up by a 0x200-aligned delta, with their
+    `data-position` and the root `/totalsize` updated; trailing zero padding
+    (uboot.img is padded to its partition) absorbs the growth where it can.
+    """
+    props = fdt_props(buf)
+    if PQ_NODE in props:
+        raise FitError("%s already exists" % PQ_NODE)
+    signature_node(buf)
+    for node, pr in props.items():
+        if node.startswith("/images/") and "data-offset" in pr:
+            raise FitError("%s uses data-offset (relative to the FDT end); only "
+                           "data-position layouts can be re-laid out" % node)
+    h = fdt_header(buf)
+    if h["off_strings"] != h["off_struct"] + h["size_struct"]:
+        raise FitError("strings block does not directly follow the structure block")
+    conf = PQ_NODE.rsplit("/", 1)[0]
+    at = None
+    for kind, path, _n, s, _e in fdt_tokens(buf):
+        if kind == "end" and path == conf:
+            at = s
+    if at is None:
+        raise FitError("no %s node" % conf)
+
+    strings = bytearray(buf[h["off_strings"]:h["off_strings"] + h["size_strings"]])
+
+    def soff(name):
+        b = name.encode() + b"\x00"
+        i = bytes(strings).find(b)
+        while i > 0 and strings[i - 1] != 0:          # must start a string
+            i = bytes(strings).find(b, i + 1)
+        if i < 0:
+            i = len(strings)
+            strings.extend(b)
+        return i
+
+    name = PQ_NODE.rsplit("/", 1)[1].encode() + b"\x00"
+    node = struct.pack(">I", FDT_BEGIN_NODE) + name + b"\x00" * (-len(name) % 4)
+    node += _fdt_prop_bytes(soff("algo"), PQ_ALGO.encode() + b"\x00")
+    node += _fdt_prop_bytes(soff("value"), b"\x00" * PQ_SIG_BYTES)
+    node += struct.pack(">I", FDT_END_NODE)
+
+    fdt = bytearray(buf[:at]) + node + bytes(buf[at:h["off_strings"]]) + strings
+    size_struct = h["size_struct"] + len(node)
+    struct.pack_into(">I", fdt, 4, len(fdt))                       # totalsize
+    struct.pack_into(">I", fdt, 12, h["off_struct"] + size_struct)  # off_strings
+    struct.pack_into(">II", fdt, 32, len(strings), size_struct)
+
+    payloads = _image_payloads(buf)
+    if not payloads:
+        return fdt + bytearray(buf[h["totalsize"]:])
+    first = min(pos for pos, _s, _h in payloads.values())
+    delta = 0 if len(fdt) <= first else _align(len(fdt) - first)
+    out = fdt + b"\x00" * (first + delta - len(fdt)) + bytearray(buf[first:])
+    if delta:
+        nprops = fdt_props(out)
+        for pname, (pos, _s, _h) in payloads.items():
+            struct.pack_into(">I", out, nprops["/images/" + pname]["data-position"][1],
+                             pos + delta)
+        root = nprops.get("/", {})
+        if "totalsize" in root:
+            old_total = struct.unpack(">I", root["totalsize"][0])[0]
+            struct.pack_into(">I", out, root["totalsize"][1], old_total + delta)
+            beyond = bytes(buf[old_total:])
+            cut = min(delta, len(beyond) - len(beyond.rstrip(b"\x00")))
+            if cut:
+                del out[len(out) - cut:]
+    return out
+
+
+def _pq_node(buf):
+    """The pq-signature node's properties, or None. Raises if it is malformed."""
+    pq = fdt_props(buf).get(PQ_NODE)
+    if pq is None:
+        return None
+    algo = pq.get("algo", (b"", 0))[0].rstrip(b"\x00").decode("latin1")
+    if algo != PQ_ALGO:
+        raise FitError("%s has algo %r; only %r is supported" % (PQ_NODE, algo, PQ_ALGO))
+    if len(pq.get("value", (b"", 0))[0]) != PQ_SIG_BYTES:
+        raise FitError("%s value must be %d bytes" % (PQ_NODE, PQ_SIG_BYTES))
+    hashed = signature_node(buf).get("hashed-nodes", (b"", 0))[0].split(b"\x00")
+    if PQ_NODE.encode() in hashed:
+        raise FitError("%s is listed in hashed-nodes: its value would sit inside the "
+                       "RSA-signed region, making the two signatures circular" % PQ_NODE)
+    return pq
+
+
+def pq_message(buf):
+    """What the PQ key signs: the RSA region digest (32 bytes). The FIPS 205
+    context PQ_CTX is applied by slhdsa.sign/verify, not prepended here."""
+    if _pq_node(buf) is None:
+        raise FitError("no %s node - run pq-prepare first (then sign RSA and PQ)" % PQ_NODE)
+    return signed_digest(buf)
+
+
+def pq_splice(buf, value):
+    pq = _pq_node(buf)
+    if pq is None:
+        raise FitError("no %s node - run pq-prepare first" % PQ_NODE)
+    raw, off = pq["value"]
+    if len(value) != len(raw):
+        raise FitError("PQ signature is %d bytes, expected %d" % (len(value), len(raw)))
+    buf[off:off + len(value)] = value
+
+
+def pq_sign_buf(buf, sk):
+    """SLH-DSA-sign a prepared FIT in place. Deterministic (FIPS 205
+    opt_rand = PK.seed), and it reads only the RSA-signed region, so it gives the
+    same bytes whether RSA was signed before, after, or not at all."""
+    slh = _slhdsa()
+    zero_fdt_padding(buf)                  # changes no hashed byte; reproducibility
+    sig = slh.sign(bytes(sk), pq_message(buf), PQ_CTX, params=PQ_PARAMS_NAME)
+    pq_splice(buf, sig)
+    if pq_problems(buf, slh.public_key(bytes(sk), PQ_PARAMS_NAME), required=True):
+        raise FitError("internal error: freshly made PQ signature does not verify")
+    return sig
+
+
+def pq_problems(buf, pq_pk, required=False):
+    """[] when the PQ signature is good - or absent and not `required`, so a
+    FIT with no PQ node passes unchanged. The RSA half is verify_buf()'s job."""
+    try:
+        pq = _pq_node(buf)
+    except FitError as e:
+        return [str(e)]
+    if pq is None:
+        return ["no %s node" % PQ_NODE] if required else []
+    if not _slhdsa().verify(bytes(pq_pk), signed_digest(buf), pq["value"][0], PQ_CTX,
+                            params=PQ_PARAMS_NAME):
+        return ["SLH-DSA signature does not verify"]
+    return []
+
+
+def _load_pq(path, want):
+    with open(path, "rb") as f:
+        return _slhdsa()._key_bytes(f.read(), want)
+
+
+def cmd_pq_prepare(a):
+    buf = pq_prepare(read(a.image))
+    dst = write_out(buf, a.image, a.out)
+    print("added %s to %s; sign it now with pq-sign and sign (RSA), in either order"
+          % (PQ_NODE, dst))
+    return 0
+
+
+def cmd_pq_digest(a):
+    d = pq_message(read(a.image))
+    if a.out:
+        with open(a.out, "wb") as f:
+            f.write(d)
+        print("wrote %s (%d bytes); sign it with SLH-DSA-SHA2-128s, context %r"
+              % (a.out, len(d), PQ_CTX.decode()))
+    else:
+        print(d.hex())
+    return 0
+
+
+def cmd_pq_sign(a):
+    buf = read(a.image)
+    if _pq_node(buf) is None:
+        buf = pq_prepare(buf)
+        print("added %s - the structure changed, so the RSA signature must be (re)made "
+              "after this" % PQ_NODE)
+    if a.pq_key:
+        pq_sign_buf(buf, _load_pq(a.pq_key, PQ_SK_BYTES))
+        how = "signed (verified)"
+    else:
+        with open(a.sig, "rb") as f:
+            value = f.read()
+        if len(value) != PQ_SIG_BYTES:
+            value = _slhdsa()._key_bytes(value, PQ_SIG_BYTES)
+        pq_splice(buf, value)
+        if a.pq_pubkey:
+            p = pq_problems(buf, _load_pq(a.pq_pubkey, PQ_PK_BYTES), required=True)
+            if p:
+                raise FitError("spliced PQ signature does NOT verify: %s" % "; ".join(p))
+        how = "spliced" + (" (verified)" if a.pq_pubkey else " (NOT verified)")
+    if a.key:
+        _algo_check(signature_node(buf), a.image)
+        n, _e, d = load_privkey(a.key)
+        sign_buf(buf, n, d)
+        how += " + RSA re-signed"
+    print("PQ %s: %s" % (how, write_out(buf, a.image, a.out)))
+    return 0
+
+
+def cmd_pq_verify(a):
+    buf = read(a.image)
+    problems = pq_problems(buf, _load_pq(a.pq_pubkey, PQ_PK_BYTES), required=True)
+    if a.pubkey:
+        _algo_check(signature_node(buf), a.image)
+        if not verify_buf(buf, load_pubkey(a.pubkey)[0]):
+            problems.insert(0, "RSA-PSS signature does not verify")
+    if problems:
+        print("FAIL: %s" % a.image)
+        for p in problems:
+            print("   - %s" % p)
+        return 2
+    print("OK: %s carries a valid SLH-DSA-SHA2-128s signature%s over its FIT metadata"
+          % (a.image, " and a valid RSA-PSS signature" if a.pubkey else ""))
     return 0
 
 
@@ -611,6 +888,18 @@ def main(argv=None):
     sk.add_argument("--pubkey", required=True, help="the new RSA public key PEM")
     sk.add_argument("--old-pubkey", required=True, help="the key currently embedded")
     add("canonicalise", cmd_canonicalise, out=True)
+    add("pq-prepare", cmd_pq_prepare, out=True)
+    pd = add("pq-digest", cmd_pq_digest)
+    pd.add_argument("-o", "--out", help="write the raw 32 bytes here")
+    ps = add("pq-sign", cmd_pq_sign, out=True)
+    g = ps.add_mutually_exclusive_group(required=True)
+    g.add_argument("--pq-key", help="SLH-DSA-SHA2-128s private key (64 bytes, raw or hex)")
+    g.add_argument("--sig", help="an externally made PQ signature (7856 bytes, raw or hex)")
+    ps.add_argument("--pq-pubkey", help="with --sig: verify the result against this key")
+    ps.add_argument("--key", help="also (re-)sign RSA with this private key PEM")
+    pv = add("pq-verify", cmd_pq_verify)
+    pv.add_argument("--pq-pubkey", required=True, help="SLH-DSA public key (32 bytes)")
+    pv.add_argument("--pubkey", help="also check the RSA signature against this PEM")
 
     a = p.parse_args(argv)
     try:
