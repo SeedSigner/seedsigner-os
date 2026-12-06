@@ -161,6 +161,7 @@ delete_unnecessary_files() {
   rm -rf ${rootfs_overlay}/opt/src/seedsigner.egg-info
   rm -rf ${rootfs_overlay}/opt/src/seedsigner/resources/seedsigner-translations/.git*
   rm -rf ${rootfs_overlay}/opt/src/seedsigner/resources/seedsigner-translations/.tx
+  rm -rf ${rootfs_overlay}/opt/src/seedsigner/resources/seedsigner-translations/docs
   rm -rf ${rootfs_overlay}/opt/src/seedsigner/resources/seedsigner-translations/tools
   rm -rf ${rootfs_overlay}/opt/tests
   rm -rf ${rootfs_overlay}/opt/tools
